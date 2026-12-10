@@ -31,7 +31,7 @@ video{display:none}
 <script>
 const cv=document.getElementById('c'),ctx=cv.getContext('2d'),vid=document.getElementById('v'),msg=document.getElementById('msg');
 const STYLES=['red','violet','title','shadow'];
-let si=0,title='blond',layers=[],live=null,tracking=false,lastStamp=0,hands=[];
+let mode='none',si=0,title='blond',layers=[],live=null,tracking=false,lastStamp=0,hands=[],stableCnt=0,cntDiff=0;
 let W=1280,H=720;
 
 function lerp(a,b,t){return a+(b-a)*t}
@@ -84,9 +84,25 @@ function rectFromHands(hs){
   r.w=Math.max(r.w,60);r.h=Math.max(r.h,60);
   return r;
 }
-function isPinch(h){
+const pin=[{on:false,n:0},{on:false,n:0}];
+function pinchRatio(h){
   const d=Math.hypot(h[4].x-h[8].x,h[4].y-h[8].y),s=Math.hypot(h[0].x-h[9].x,h[0].y-h[9].y)||1;
-  return d/s<.28;
+  return d/s;
+}
+// returns true once per deliberate pinch: tips must stay close for 4 frames, then must open fully before re-arming
+function pinchEvents(){
+  if(mode!=='mp')return false;
+  let fire=false;
+  for(let i=0;i<2;i++){
+    const st=pin[i],h=hands[i];
+    if(!h){st.on=false;st.n=0;continue}
+    const r=pinchRatio(h);
+    if(!st.on){
+      st.n=r<.2?st.n+1:0;
+      if(st.n>=4){st.on=true;fire=true}
+    }else if(r>.4){st.on=false;st.n=0}
+  }
+  return fire;
 }
 function stamp(){
   if(!live)return;
@@ -104,17 +120,35 @@ function frame(){
   }
   for(const l of layers)paint(l.r,l.s);
   if(tracking){
-    const t=rectFromHands(hands);
-    if(t){live=live?{x:lerp(live.x,t.x,.35),y:lerp(live.y,t.y,.35),w:lerp(live.w,t.w,.35),h:lerp(live.h,t.h,.35)}:t}
-    else live=null;
+    // only accept a change in hand count after it has persisted for a few frames
+    if(hands.length===stableCnt)cntDiff=0;
+    else if(++cntDiff>=7){stableCnt=hands.length;cntDiff=0}
+    if(stableCnt===0)live=null;
+    else if(hands.length===stableCnt){
+      const t=rectFromHands(hands);
+      if(t){
+        if(!live)live=t;
+        else{
+          // adaptive smoothing: calm when still, responsive when moving fast
+          const sp=Math.hypot(t.x-live.x,t.y-live.y,t.w-live.w,t.h-live.h);
+          const k=Math.min(.7,.12+sp/250);
+          live={x:lerp(live.x,t.x,k),y:lerp(live.y,t.y,k),w:lerp(live.w,t.w,k),h:lerp(live.h,t.h,k)};
+        }
+      }
+    }
     if(live){paint(live,STYLES[si]);outline(live,hands.length+' hand'+(hands.length>1?'s':''))}
-    for(const h of hands){
-      const xs=h.map(p=>(1-p.x)*W),ys=h.map(p=>p.y*H);
+    for(let i=0;i<hands.length;i++){
+      const h=hands[i],xs=h.map(p=>(1-p.x)*W),ys=h.map(p=>p.y*H);
       const x0=Math.min(...xs),y0=Math.min(...ys);
       outline({x:x0,y:y0,w:Math.max(...xs)-x0,h:Math.max(...ys)-y0},'');
+      if(mode==='mp'){
+        const on=pin[i]&&pin[i].on,ax=(1-h[4].x)*W,ay=h[4].y*H,bx=(1-h[8].x)*W,by=h[8].y*H;
+        ctx.save();ctx.strokeStyle=on?'#ff3355':'#39ff6a';ctx.fillStyle=ctx.strokeStyle;ctx.lineWidth=3;
+        ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();
+        ctx.beginPath();ctx.arc(ax,ay,6,0,7);ctx.arc(bx,by,6,0,7);ctx.fill();ctx.restore();
+      }
     }
-    const now=performance.now();
-    if(hands.some(isPinch)&&now-lastStamp>700){lastStamp=now;stamp()}
+    if(pinchEvents()&&performance.now()-lastStamp>400){lastStamp=performance.now();stamp()}
   }else if(live){paint(live,STYLES[si]);outline(live,'')}
   drawCalib();
   requestAnimationFrame(frame);
@@ -195,12 +229,6 @@ function motionStep(){
       return boxToHand(Math.max(0,1-(k.x1+1)/MW-px),Math.max(0,k.y0/MH-py),Math.min(1,1-k.x0/MW+px),Math.min(1,(k.y1+1)/MH+py));
     });
   }else if(++miss>8)hands=[];
-  // clap: two hands far apart, then together -> stamp
-  if(hands.length===2){
-    const gap=Math.abs(hands[0][9].x-hands[1][9].x),now=performance.now();
-    if(gap>.3)gapT=now;
-    if(gap<.16&&now-gapT<800&&now-lastStamp>900){lastStamp=now;stamp()}
-  }
 }
 function drawCalib(){
   if(!calibAt)return;
@@ -223,21 +251,21 @@ async function startTracking(){
     return;
   }
   vid.srcObject=stream;await vid.play();tracking=true;
-  let mode='motion';
+  mode='motion';
   try{
     if(typeof Hands==='undefined')throw 0;
     const hd=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
-    hd.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});
+    hd.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.65,minTrackingConfidence:.6});
     hd.onResults(res=>{if(mode!=='mp')return;const r=res.multiHandLandmarks||[];if(r.length){hands=r;miss=0}else if(++miss>6)hands=[]});
     await Promise.race([hd.initialize(),new Promise((_,j)=>setTimeout(j,10000))]);
     mode='mp';
-    msg.textContent='two hands = frame corners · pinch to stamp';
+    msg.textContent='two hands = frame corners · pinch thumb+index (line turns red) to stamp';
     (async function loop(){
       if(vid.readyState>=2){try{await hd.send({image:vid})}catch(e){}}
       requestAnimationFrame(loop);
     })();
   }catch(e){
-    msg.textContent='built-in tracker: tap “calibrate” first for best results · keep hands moving · clap to stamp';
+    msg.textContent='built-in tracker: tap “calibrate” first for best results · keep hands moving · tap screen / space to stamp';
     (function loop(){if(vid.readyState>=2)motionStep();requestAnimationFrame(loop)})();
   }
 }
@@ -245,7 +273,7 @@ async function startTracking(){
 // ---------- pointer fallback ----------
 let drag=null;
 function pos(e){const b=cv.getBoundingClientRect(),k=Math.min(b.width/W,b.height/H),ox=(b.width-W*k)/2,oy=(b.height-H*k)/2;return{x:(e.clientX-b.left-ox)/k,y:(e.clientY-b.top-oy)/k}}
-cv.addEventListener('pointerdown',e=>{if(tracking)return;drag=pos(e)});
+cv.addEventListener('pointerdown',e=>{if(tracking){stamp();return}drag=pos(e)});
 cv.addEventListener('pointermove',e=>{if(tracking||!drag)return;const p=pos(e);live={x:Math.min(drag.x,p.x),y:Math.min(drag.y,p.y),w:Math.abs(p.x-drag.x),h:Math.abs(p.y-drag.y)}});
 cv.addEventListener('pointerup',()=>{if(tracking||!drag)return;drag=null;if(live&&live.w>20&&live.h>20)stamp();live=null});
 

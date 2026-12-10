@@ -26,23 +26,58 @@ video{display:none}
   <button id="bCal">calibrate</button>
   <button id="bClear">clear</button>
   <button id="bTitle">title</button>
+  <button id="bImg">image</button>
+  <input id="fImg" type="file" accept="image/*" hidden>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/face_detection.js"></script>
 <script>
 const cv=document.getElementById('c'),ctx=cv.getContext('2d'),vid=document.getElementById('v'),msg=document.getElementById('msg');
 const STYLES=['red','violet','blond','shadow'];
-let mode='none',si=0,title='blond',layers=[],live=null,tracking=false,lastStamp=0,hands=[],stableCnt=0,cntDiff=0;
+let mode='none',si=0,title='blond',layers=[],live=null,tracking=false,lastStamp=0,hands=[],stableCnt=0,cntDiff=0,face=null,faceMiss=0;
 let W=1280,H=720;
 
 function lerp(a,b,t){return a+(b-a)*t}
-function setStyleLabel(){document.getElementById('bStyle').textContent='style: '+STYLES[si]}
+function setStyleLabel(){document.getElementById('bStyle').textContent='style: '+STYLES[si];const b=document.getElementById('bImg');if(b)b.textContent=imgs[STYLES[si]]?'remove image':'image'}
+
+// ---------- face box (canvas coords, mirrored) ----------
+function setFace(b){            // b = {x,y,w,h} or null
+  if(!b){if(++faceMiss>20)face=null;return}
+  faceMiss=0;
+  face=face?{x:lerp(face.x,b.x,.45),y:lerp(face.y,b.y,.45),w:lerp(face.w,b.w,.45),h:lerp(face.h,b.h,.45)}:b;
+}
+function faceFor(r){            // real face if we have one, else a sensible spot inside the stamp
+  return face||{x:r.x+r.w*.34,y:r.y+r.h*.22,w:r.w*.32,h:r.h*.4};
+}
+function camCrop(sx,sy,sw,sh,dx,dy,dw,dh){      // crop of the (mirrored) camera view
+  if(!(tracking&&vid.readyState>=2)){ctx.fillStyle='#6b5d52';ctx.fillRect(dx,dy,dw,dh);return}
+  ctx.save();ctx.translate(dx+dw,dy);ctx.scale(-1,1);
+  ctx.drawImage(vid,W-(sx+sw),sy,sw,sh,0,0,dw,dh);ctx.restore();
+}
+const tmpc=document.createElement('canvas'),tmpx=tmpc.getContext('2d');
+function softFace(F,sc){        // live camera cut out in a soft ellipse around the face
+  if(!(tracking&&vid.readyState>=2))return;
+  tmpc.width=W;tmpc.height=H;
+  tmpx.save();tmpx.translate(W,0);tmpx.scale(-1,1);tmpx.drawImage(vid,0,0,W,H);tmpx.restore();
+  tmpx.globalCompositeOperation='destination-in';
+  tmpx.filter='blur('+Math.max(2,F.w*.05)+'px)';tmpx.fillStyle='#000';
+  tmpx.beginPath();tmpx.ellipse(F.x+F.w/2,F.y+F.h/2,F.w*.5*(sc||1.1),F.h*.55*(sc||1.1),0,0,7);tmpx.fill();
+  tmpx.filter='none';tmpx.globalCompositeOperation='source-over';
+  ctx.drawImage(tmpc,0,0);
+}
 
 // ---------- panel painters (layouts measured from the reference video) ----------
-function hole(x,y,w,h,border,bw){
-  // a transparent window: shows the live camera at the same spot, like in the reference
+const pxc=document.createElement('canvas'),pxx=pxc.getContext('2d');
+function hole(x,y,w,h,border,bw,pix){
+  // a transparent window: shows the live camera at the same spot; pix>0 mosaics it
   ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
-  if(tracking&&vid.readyState>=2){ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(vid,0,0,W,H)}
-  else{ctx.fillStyle='#6b5d52';ctx.fillRect(x,y,w,h)}
+  if(tracking&&vid.readyState>=2){
+    if(pix>0){
+      pxc.width=Math.ceil(W/pix);pxc.height=Math.ceil(H/pix);
+      pxx.save();pxx.translate(pxc.width,0);pxx.scale(-1,1);pxx.drawImage(vid,0,0,pxc.width,pxc.height);pxx.restore();
+      ctx.imageSmoothingEnabled=false;ctx.drawImage(pxc,0,0,pxc.width,pxc.height,0,0,pxc.width*pix,pxc.height*pix);
+    }else{ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(vid,0,0,W,H)}
+  }else{ctx.fillStyle='#6b5d52';ctx.fillRect(x,y,w,h)}
   ctx.restore();
   if(border){ctx.save();ctx.strokeStyle=border;ctx.lineWidth=bw||3;ctx.strokeRect(x+(bw||3)/2,y+(bw||3)/2,w-(bw||3),h-(bw||3));ctx.restore()}
 }
@@ -64,15 +99,28 @@ function barcode(x,y,w,h){
   while(cx<x+w*.94){const bw=(1+((i*7+3)%4))*w*.012;ctx.fillRect(cx,y+h*.08,bw,h*.84);cx+=bw+w*.018*(1+(i*5%3));i++}
   ctx.restore();
 }
+const imgs={};
 function paint(r,style){
   const {x,y,w,h}=r,m=Math.min(w,h);
   ctx.save();
+  const im=imgs[style];
+  if(im){
+    ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
+    const k=Math.max(w/im.width,h/im.height),iw=im.width*k,ih=im.height*k;
+    ctx.drawImage(im,x+(w-iw)/2,y+(h-ih)/2,iw,ih);ctx.restore();return;
+  }
   if(style==='red'){
     ctx.fillStyle='#dc0833';ctx.fillRect(x,y,w,h);
-    const q=m*.58;hole(x+(w-q)/2,y+(h-q)/2,q,q,'#e3a032',Math.max(2,m*.016));
+    // effect: your face is mosaicked, in an orange-bordered window that follows it
+    const F=faceFor(r),q=Math.max(F.w,F.h)*1.05,cx=F.x+F.w/2,cy=F.y+F.h/2;
+    ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
+    hole(cx-q/2,cy-q/2,q,q,'#e3a032',Math.max(2,m*.016),Math.max(6,q/9));
+    ctx.restore();
     advisory(x+w-m*.2-m*.02,y+h-m*.124-m*.02,m*.2);
   }else if(style==='violet'){
     ctx.fillStyle='#7b70c6';ctx.fillRect(x,y,w,h);
+    // effect: everything is cleared except your face
+    ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();softFace(faceFor(r),1.25);ctx.restore();
     advisory(x+w-m*.2-m*.02,y+h-m*.124-m*.02,m*.2);
   }else if(style==='title'||style==='blond'){
     ctx.fillStyle='#fbfbfb';ctx.fillRect(x,y,w,h);
@@ -84,7 +132,12 @@ function paint(r,style){
     if('letterSpacing' in ctx)ctx.letterSpacing=(-fs*.04)+'px';
     ctx.fillText(title,x+w/2,y+h*.085);
     if('letterSpacing' in ctx)ctx.letterSpacing='0px';
-    hole(x+w*.22,y+h*.165,w*.56,h*.705,'#8d8d90',1.5);
+    // effect: the window always re-centres on your face
+    {const wx=x+w*.22,wy=y+h*.165,ww=w*.56,wh=h*.705,F=faceFor(r),fc=F.x+F.w/2,fm=F.y+F.h/2;
+     const ch=Math.max(F.h*2.3,40),cw=ch*ww/wh;
+     ctx.save();ctx.beginPath();ctx.rect(wx,wy,ww,wh);ctx.clip();
+     camCrop(fc-cw/2,fm-ch*.46,cw,ch,wx,wy,ww,wh);ctx.restore();
+     ctx.save();ctx.strokeStyle='#8d8d90';ctx.lineWidth=1.5;ctx.strokeRect(wx,wy,ww,wh);ctx.restore();}
     const bw=w*.12,by=y+h*.9,bh=h*.075;
     barcode(x+w*.375,by,bw,bh);
     advisory(x+w*.51,by-bh*.05,bh*1.55);
@@ -92,13 +145,16 @@ function paint(r,style){
     const g=ctx.createLinearGradient(x,y,x,y+h*.75);
     g.addColorStop(0,'#5d83ad');g.addColorStop(.55,'#9fb6d0');g.addColorStop(1,'#cdd6e1');
     ctx.fillStyle=g;ctx.fillRect(x,y,w,h);
-    ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
-    ctx.filter='blur('+Math.max(1,m*.012)+'px)';ctx.fillStyle='#030303';
-    ctx.beginPath();ctx.ellipse(x+w*.5,y+h*.3,w*.17,h*.19,0,0,7);ctx.fill();               // head
-    ctx.beginPath();ctx.moveTo(x+w*.1,y+h*.85);ctx.bezierCurveTo(x+w*.12,y+h*.52,x+w*.34,y+h*.5,x+w*.42,y+h*.45);
-    ctx.lineTo(x+w*.6,y+h*.45);ctx.bezierCurveTo(x+w*.75,y+h*.5,x+w*.9,y+h*.52,x+w*.92,y+h*.85);ctx.fill();   // shoulders
-    ctx.fillRect(x,y+h*.78,w,h*.22);                                                           // black base
-    ctx.restore();
+    // effect: your face and shoulders become the shadow
+    {const F=faceFor(r),fc=F.x+F.w/2,fy=F.y+F.h/2,base=y+h;
+     ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
+     ctx.filter='blur('+Math.max(2,F.w*.04)+'px)';ctx.fillStyle='#030303';
+     ctx.beginPath();ctx.ellipse(fc,fy,F.w*.52,F.h*.6,0,0,7);ctx.fill();
+     ctx.beginPath();ctx.moveTo(fc-F.w*1.7,base);
+     ctx.bezierCurveTo(fc-F.w*1.6,F.y+F.h*1.35,fc-F.w*.7,F.y+F.h*1.05,fc-F.w*.3,F.y+F.h*.9);
+     ctx.lineTo(fc+F.w*.3,F.y+F.h*.9);
+     ctx.bezierCurveTo(fc+F.w*.7,F.y+F.h*1.05,fc+F.w*1.6,F.y+F.h*1.35,fc+F.w*1.7,base);ctx.fill();
+     ctx.fillRect(x,y+h*.8,w,h*.2);ctx.restore();}
     advisory(x+w*.03,y+h*.86,Math.max(18,m*.2));
   }
   ctx.restore();
@@ -131,7 +187,7 @@ function pinchRatio(h){
   const d=Math.hypot(h[4].x-h[8].x,h[4].y-h[8].y),s=Math.hypot(h[0].x-h[9].x,h[0].y-h[9].y)||1;
   return d/s;
 }
-// returns true once per deliberate pinch: tips must stay close for 4 frames, then must open fully before re-arming
+// returns true once per deliberate pinch: tips must stay close for 2 frames, then must open fully before re-arming
 function pinchEvents(){
   if(mode!=='mp')return false;
   let fire=false;
@@ -140,9 +196,9 @@ function pinchEvents(){
     if(!h){st.on=false;st.n=0;continue}
     const r=pinchRatio(h);
     if(!st.on){
-      st.n=r<.2?st.n+1:0;
-      if(st.n>=4){st.on=true;fire=true}
-    }else if(r>.4){st.on=false;st.n=0}
+      st.n=r<.34?st.n+1:0;
+      if(st.n>=2){st.on=true;fire=true}
+    }else if(r>.52){st.on=false;st.n=0}
   }
   return fire;
 }
@@ -199,8 +255,8 @@ function frame(){
 // ---------- built-in tracker: skin colour (YCbCr) + motion + blob tracking ----------
 const MW=192,MH=108,mc=document.createElement('canvas');mc.width=MW;mc.height=MH;
 const mx=mc.getContext('2d',{willReadFrequently:true});
-let prevG=null,miss=0,gapT=0,calibAt=0,calibNow=false,cal=null;
-const energy=new Float32Array(MW*MH),still=new Uint8Array(MW*MH),mask=new Uint8Array(MW*MH),dil=new Uint8Array(MW*MH),lab=new Int32Array(MW*MH);
+let fdTick=0,hasFD=false,prevG=null,miss=0,gapT=0,calibAt=0,calibNow=false,cal=null;
+const energy=new Float32Array(MW*MH),still=new Uint8Array(MW*MH),mask=new Uint8Array(MW*MH),maskF=new Uint8Array(MW*MH),dil=new Uint8Array(MW*MH),lab=new Int32Array(MW*MH);
 const CAL={x0:MW*.38|0,x1:MW*.62|0,y0:MH*.32|0,y1:MH*.68|0};
 
 function ycc(r,g,b){return[.299*r+.587*g+.114*b,128-.168736*r-.331264*g+.5*b,128+.5*r-.418688*g-.081312*b]}
@@ -225,7 +281,7 @@ function boxToHand(x0,y0,x1,y1){
   h[9]=P((x0+x1)/2,(y0+y1)/2);h[8]=P(x1,y1);h[12]=P(x1,y0);h[16]=P(x0,y1);h[20]=P(x1,y1);
   return h;
 }
-function motionStep(){
+function motionStep(driveHands=true){
   mx.drawImage(vid,0,0,MW,MH);
   const d=mx.getImageData(0,0,MW,MH).data,N=MW*MH,g=new Uint8Array(N);
   if(calibNow){calibNow=false;sampleCal(d)}
@@ -237,40 +293,58 @@ function motionStep(){
     const sk=isSkin(r,gg,b);
     still[i]=(sk&&energy[i]<.15)?Math.min(255,still[i]+1):0;   // long-still skin = face/background
     mask[i]=sk&&still[i]<120?1:0;
+    maskF[i]=sk?1:0;
   }
   prevG=g;
-  // clean up: 3x3 dilate so fingers join the palm
-  for(let y=1;y<MH-1;y++)for(let x=1;x<MW-1;x++){
-    const i=y*MW+x;
-    dil[i]=(mask[i]|mask[i-1]|mask[i+1]|mask[i-MW]|mask[i+MW]|mask[i-MW-1]|mask[i-MW+1]|mask[i+MW-1]|mask[i+MW+1]);
-  }
-  // connected components
-  lab.fill(0);let L=0;const comps=[],stack=[];
-  for(let s0=0;s0<N;s0++){
-    if(!dil[s0]||lab[s0])continue;
-    L++;let x0=MW,y0=MH,x1=0,y1=0,area=0,en=0;
-    stack.push(s0);lab[s0]=L;
-    while(stack.length){
-      const i=stack.pop(),x=i%MW,y=(i/MW)|0;
-      if(mask[i]){area++;en+=energy[i];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
-      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
-        const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=MW||ny>=MH)continue;
-        const j=ny*MW+nx;if(dil[j]&&!lab[j]){lab[j]=L;stack.push(j)}
-      }
-    }
-    if(area>=70&&x1-x0>=6&&y1-y0>=6)comps.push({x0,y0,x1,y1,area,en:en/area});
-  }
+  const comps=labelComps(mask);
   comps.sort((a,b)=>b.area-a.area);
   let c=comps.slice(0,3);
   if(c.length===3){c.sort((a,b)=>a.en-b.en);c.shift()}          // drop the stillest = probably the face
   c=c.slice(0,2).sort((a,b)=>(a.x0+a.x1)-(b.x0+b.x1));
-  if(c.length){
+  if(!driveHands){}
+  else if(c.length){
     miss=0;
     hands=c.map(k=>{
       const px=2/MW,py=2/MH;
       return boxToHand(Math.max(0,1-(k.x1+1)/MW-px),Math.max(0,k.y0/MH-py),Math.min(1,1-k.x0/MW+px),Math.min(1,(k.y1+1)/MH+py));
     });
   }else if(++miss>8)hands=[];
+  if(!hasFD)faceFromSkin(c);
+}
+function faceFromSkin(handComps){
+  const fc=labelComps(maskF).filter(k=>{
+    const cy=(k.y0+k.y1)/2/MH,ar=(k.x1-k.x0)/(k.y1-k.y0);
+    if(cy>.72||ar<.45||ar>1.5||k.area<120)return false;
+    return !handComps.some(hc=>{       // not one of the hands
+      const ox=Math.min(k.x1,hc.x1)-Math.max(k.x0,hc.x0),oy=Math.min(k.y1,hc.y1)-Math.max(k.y0,hc.y0);
+      return ox>0&&oy>0&&ox*oy>.5*(k.x1-k.x0)*(k.y1-k.y0)&&hc.en>.25;
+    });
+  }).sort((a,b)=>b.area-a.area)[0];
+  if(!fc){setFace(null);return}
+  const sx=W/MW,sy=H/MH,x0=(MW-1-fc.x1)*sx,w=(fc.x1-fc.x0+2)*sx,h=(fc.y1-fc.y0+2)*sy*1.2;
+  setFace({x:x0,y:fc.y0*sy-h*.12,w,h});
+}
+function labelComps(m){
+  for(let y=1;y<MH-1;y++)for(let x=1;x<MW-1;x++){
+    const i=y*MW+x;
+    dil[i]=(m[i]|m[i-1]|m[i+1]|m[i-MW]|m[i+MW]|m[i-MW-1]|m[i-MW+1]|m[i+MW-1]|m[i+MW+1]);   // 3x3 dilate joins fingers to the palm
+  }
+  const N=MW*MH,out=[],stack=[];lab.fill(0);let L=0;
+  for(let s0=0;s0<N;s0++){
+    if(!dil[s0]||lab[s0])continue;
+    L++;let x0=MW,y0=MH,x1=0,y1=0,area=0,en=0;
+    stack.push(s0);lab[s0]=L;
+    while(stack.length){
+      const i=stack.pop(),x=i%MW,y=(i/MW)|0;
+      if(m[i]){area++;en+=energy[i];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+        const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=MW||ny>=MH)continue;
+        const j=ny*MW+nx;if(dil[j]&&!lab[j]){lab[j]=L;stack.push(j)}
+      }
+    }
+    if(area>=70&&x1-x0>=6&&y1-y0>=6)out.push({x0,y0,x1,y1,area,en:area?en/area:0});
+  }
+  return out;
 }
 function drawCalib(){
   if(!calibAt)return;
@@ -301,9 +375,34 @@ async function startTracking(){
     hd.onResults(res=>{if(mode!=='mp')return;const r=res.multiHandLandmarks||[];if(r.length){hands=r;miss=0}else if(++miss>6)hands=[]});
     await Promise.race([hd.initialize(),new Promise((_,j)=>setTimeout(j,10000))]);
     mode='mp';
-    msg.textContent='two hands = frame corners · pinch thumb+index (line turns red) to stamp';
+    let fd=null;
+    try{
+      if(typeof FaceDetection!=='undefined'){
+        fd=new FaceDetection({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/'+f});
+        fd.setOptions({model:'short',minDetectionConfidence:.5});
+        fd.onResults(r=>{
+          const ds=r.detections||[];
+          if(!ds.length){setFace(null);return}
+          const bb=ds.map(d=>d.boundingBox||(d.locationData&&d.locationData.relativeBoundingBox)).filter(Boolean)
+            .sort((a,b)=>b.width*b.height-a.width*a.height)[0];
+          if(!bb){setFace(null);return}
+          const cx=bb.xCenter!==undefined?bb.xCenter:bb.xmin+bb.width/2,cy=bb.yCenter!==undefined?bb.yCenter:bb.ymin+bb.height/2;
+          const w=bb.width*W*1.15,h=bb.height*H*1.35;
+          setFace({x:(1-cx)*W-w/2,y:cy*H-h/2-h*.04,w,h});
+        });
+        await Promise.race([fd.initialize(),new Promise((_,j)=>setTimeout(j,10000))]);
+        hasFD=true;
+      }
+    }catch(e){fd=null;hasFD=false}
+    msg.textContent='two hands = frame corners · pinch thumb+index (line turns red) to stamp'+(hasFD?'':' · (using approximate face tracking)');
     (async function loop(){
-      if(vid.readyState>=2){try{await hd.send({image:vid})}catch(e){}}
+      if(vid.readyState>=2){
+        try{
+          await hd.send({image:vid});
+          if(fd&&hasFD&&(++fdTick%2===0))await fd.send({image:vid});
+          else if(!hasFD)motionStep(false);
+        }catch(e){}
+      }
       requestAnimationFrame(loop);
     })();
   }catch(e){
@@ -323,6 +422,11 @@ cv.addEventListener('pointerup',()=>{if(tracking||!drag)return;drag=null;if(live
 bStyle.onclick=()=>{si=(si+1)%STYLES.length;setStyleLabel()};
 bStamp.onclick=stamp;
 bCal.onclick=calibrate;
+bImg.onclick=()=>{if(imgs[STYLES[si]]){delete imgs[STYLES[si]];bImg.textContent='image'}else fImg.click()};
+fImg.onchange=()=>{
+  const f=fImg.files[0];if(!f)return;
+  const im=new Image();im.onload=()=>{imgs[STYLES[si]]=im;bImg.textContent='remove image'};im.src=URL.createObjectURL(f);fImg.value='';
+};
 bClear.onclick=()=>{layers=[]};
 bTitle.onclick=()=>{try{const t=prompt('Title for the white card:',title);if(t)title=t.slice(0,16)}catch(e){}};
 addEventListener('keydown',e=>{if(e.key==='c')layers=[];if(e.key==='k')calibrate();if(e.key===' ')stamp();if(e.key==='s'){si=(si+1)%STYLES.length;setStyleLabel()}});

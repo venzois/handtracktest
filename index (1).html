@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>hand frames</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:search" content="A webcam toy that tracks your hands and stretches a coloured frame between them. Pinch to stamp the frame down as a red, violet, white title-card or silhouette panel. Resembles hand-tracking video-art filters.">
+<style>
+:root{--bg:#0b0d0f;--fg:#e8ecef;--ac:#39ff6a;box-sizing:border-box}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0d0f;--fg:#e8ecef}}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:ui-monospace,Menlo,Consolas,monospace;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;touch-action:none}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:12px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center;background:linear-gradient(transparent,rgba(0,0,0,.7))}
+button{font:inherit;color:var(--fg);background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:8px 12px}
+#msg{position:fixed;top:10px;left:0;right:0;text-align:center;font-size:13px;opacity:.85;padding:0 12px}
+video{display:none}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<video id="v" playsinline muted></video>
+<div id="msg">loading hand tracking…</div>
+<div id="ui">
+  <button id="bStyle">style: red</button>
+  <button id="bStamp">stamp</button>
+  <button id="bClear">clear</button>
+  <button id="bTitle">title</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d'),vid=document.getElementById('v'),msg=document.getElementById('msg');
+const STYLES=['red','violet','title','shadow'];
+let si=0,title='blond',layers=[],live=null,tracking=false,lastStamp=0,hands=[];
+let W=1280,H=720;
+
+function lerp(a,b,t){return a+(b-a)*t}
+function setStyleLabel(){document.getElementById('bStyle').textContent='style: '+STYLES[si]}
+
+// ---------- panel painters ----------
+function paint(r,style){
+  const {x,y,w,h}=r;
+  ctx.save();
+  if(style==='red'){ctx.fillStyle='#d9143a';ctx.fillRect(x,y,w,h)}
+  else if(style==='violet'){ctx.fillStyle='#8d82d6';ctx.fillRect(x,y,w,h)}
+  else if(style==='title'){
+    ctx.fillStyle='#e9e9e7';ctx.fillRect(x,y,w,h);
+    ctx.fillStyle='#e9e9e7';
+    const p=Math.min(w,h)*.1;
+    ctx.fillStyle='#8a7d6c';ctx.fillRect(x+p,y+p*2.2,w-p*2,h-p*3.6);
+    ctx.fillStyle='#111';ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.font='900 '+Math.max(10,Math.min(w,h)*.14)+'px Helvetica,Arial,sans-serif';
+    ctx.fillText(title,x+w/2,y+p*1.2);
+    ctx.fillStyle='#222';ctx.fillRect(x+p,y+h-p*1.2,w*.12,p*.5);ctx.fillRect(x+w-p-w*.12,y+h-p*1.2,w*.12,p*.5);
+  }else{
+    const g=ctx.createLinearGradient(x,y,x+w,y+h);g.addColorStop(0,'#c9d6ea');g.addColorStop(1,'#5b6f93');
+    ctx.fillStyle=g;ctx.fillRect(x,y,w,h);
+    ctx.fillStyle='#07090c';
+    ctx.beginPath();ctx.ellipse(x+w*.5,y+h*.38,w*.17,h*.2,0,0,7);ctx.fill();
+    ctx.beginPath();ctx.moveTo(x+w*.12,y+h);ctx.quadraticCurveTo(x+w*.5,y+h*.45,x+w*.88,y+h);ctx.fill();
+  }
+  ctx.restore();
+}
+function outline(r,label){
+  ctx.save();ctx.strokeStyle='#39ff6a';ctx.lineWidth=2;ctx.strokeRect(r.x,r.y,r.w,r.h);
+  if(label){ctx.fillStyle='#39ff6a';ctx.font='12px monospace';ctx.fillText(label,r.x+4,r.y-6)}
+  ctx.restore();
+}
+
+// ---------- rectangle from hands ----------
+function rectFromHands(hs){
+  if(!hs.length)return null;
+  let pts=hs.map(h=>({x:(1-h[9].x)*W,y:h[9].y*H}));
+  let r;
+  if(pts.length>=2){
+    const a=pts[0],b=pts[1];
+    r={x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),w:Math.abs(a.x-b.x),h:Math.abs(a.y-b.y)};
+  }else{
+    const h=hs[0];let xs=h.map(p=>(1-p.x)*W),ys=h.map(p=>p.y*H);
+    const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+    const cx=(x0+x1)/2,cy=(y0+y1)/2,s=1.7;
+    r={x:cx-(x1-x0)*s/2,y:cy-(y1-y0)*s/2,w:(x1-x0)*s,h:(y1-y0)*s};
+  }
+  r.w=Math.max(r.w,60);r.h=Math.max(r.h,60);
+  return r;
+}
+function isPinch(h){
+  const d=Math.hypot(h[4].x-h[8].x,h[4].y-h[8].y),s=Math.hypot(h[0].x-h[9].x,h[0].y-h[9].y)||1;
+  return d/s<.28;
+}
+function stamp(){
+  if(!live)return;
+  layers.push({r:{...live},s:STYLES[si]});
+  if(layers.length>40)layers.shift();
+  si=(si+1)%STYLES.length;setStyleLabel();
+}
+
+// ---------- main loop ----------
+function frame(){
+  if(vid.videoWidth&&(vid.videoWidth!==W)){W=vid.videoWidth;H=vid.videoHeight;cv.width=W;cv.height=H}
+  ctx.fillStyle='#0b0d0f';ctx.fillRect(0,0,W,H);
+  if(tracking&&vid.readyState>=2){
+    ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.globalAlpha=.9;ctx.drawImage(vid,0,0,W,H);ctx.restore();
+  }
+  for(const l of layers)paint(l.r,l.s);
+  if(tracking){
+    const t=rectFromHands(hands);
+    if(t){live=live?{x:lerp(live.x,t.x,.35),y:lerp(live.y,t.y,.35),w:lerp(live.w,t.w,.35),h:lerp(live.h,t.h,.35)}:t}
+    else live=null;
+    if(live){paint(live,STYLES[si]);outline(live,hands.length+' hand'+(hands.length>1?'s':''))}
+    for(const h of hands){
+      const xs=h.map(p=>(1-p.x)*W),ys=h.map(p=>p.y*H);
+      const x0=Math.min(...xs),y0=Math.min(...ys);
+      outline({x:x0,y:y0,w:Math.max(...xs)-x0,h:Math.max(...ys)-y0},'');
+    }
+    const now=performance.now();
+    if(hands.some(isPinch)&&now-lastStamp>700){lastStamp=now;stamp()}
+  }else if(live){paint(live,STYLES[si]);outline(live,'')}
+  requestAnimationFrame(frame);
+}
+
+// ---------- fallback tracker: skin colour + motion, no libraries ----------
+const MW=160,MH=90,mc=document.createElement('canvas');mc.width=MW;mc.height=MH;
+const mx=mc.getContext('2d',{willReadFrequently:true});
+let prevG=null,energy=new Float32Array(MW*MH),gapWas=0,gapT=0;
+function boxToHand(x0,y0,x1,y1){
+  const P=(x,y)=>({x,y,z:0}),h=[];
+  for(let i=0;i<21;i++)h.push(P(x0,y0));
+  const cx=(x0+x1)/2,cy=(y0+y1)/2;
+  h[9]=P(cx,cy);h[8]=P(x1,y1);h[12]=P(x1,y0);h[16]=P(x0,y1);h[20]=P(x1,y1);
+  return h;
+}
+function motionStep(){
+  mx.drawImage(vid,0,0,MW,MH);
+  const d=mx.getImageData(0,0,MW,MH).data,g=new Uint8Array(MW*MH);
+  const cols=[new Uint16Array(MW),new Uint16Array(MW)],rows=[new Uint16Array(MH),new Uint16Array(MH)],cnt=[0,0];
+  for(let i=0;i<MW*MH;i++){
+    const r=d[i*4],gg=d[i*4+1],b=d[i*4+2];
+    g[i]=(r+gg+b)/3;
+    const moved=prevG&&Math.abs(g[i]-prevG[i])>14;
+    energy[i]=moved?1:energy[i]*.9;
+    const mn=Math.min(r,gg,b),skin=r>80&&r>gg&&r>b&&(r-mn)>14&&Math.abs(r-gg)>8&&r-b>18;
+    if(skin&&energy[i]>.35){
+      const x=i%MW,y=(i/MW)|0,k=x<MW/2?0:1;
+      cols[k][x]++;rows[k][y]++;cnt[k]++;
+    }
+  }
+  prevG=g;
+  const q=(arr,n,lo,hi)=>{let t=0,a=-1,b=-1;for(let i=0;i<arr.length;i++){t+=arr[i];if(a<0&&t>=n*lo)a=i;if(b<0&&t>=n*hi){b=i;break}}return [a,b<0?arr.length-1:b]};
+  const out=[];
+  for(let k=0;k<2;k++){
+    if(cnt[k]<45)continue;
+    const [x0,x1]=q(cols[k],cnt[k],.05,.95),[y0,y1]=q(rows[k],cnt[k],.05,.95);
+    if(x1-x0<4||y1-y0<4)continue;
+    out.push(boxToHand(1-(x1+1)/MW,y0/MH,1-x0/MW,(y1+1)/MH));
+  }
+  hands=out;
+  // clap = hands come together after being apart -> stamp
+  if(out.length===2){
+    const gap=Math.abs(out[0][9].x-out[1][9].x),now=performance.now();
+    if(gap>.3)gapT=now;
+    if(gap<.14&&now-gapT<700&&now-lastStamp>900){lastStamp=now;stamp()}
+  }
+}
+
+async function startTracking(){
+  let stream;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:'user'},audio:false});
+  }catch(e){
+    tracking=false;
+    msg.textContent='camera blocked ('+(e.name||'error')+'). Open this file in Chrome/Safari on a computer and allow the camera. Meanwhile: drag on screen to draw frames.';
+    return;
+  }
+  vid.srcObject=stream;await vid.play();tracking=true;
+  let mode='motion';
+  try{
+    if(typeof Hands==='undefined')throw 0;
+    const hd=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
+    hd.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.5,minTrackingConfidence:.5});
+    hd.onResults(res=>{if(mode==='mp')hands=res.multiHandLandmarks||[]});
+    await Promise.race([hd.initialize(),new Promise((_,j)=>setTimeout(j,10000))]);
+    mode='mp';
+    msg.textContent='two hands = frame corners · pinch to stamp';
+    (async function loop(){
+      if(vid.readyState>=2){try{await hd.send({image:vid})}catch(e){}}
+      requestAnimationFrame(loop);
+    })();
+  }catch(e){
+    msg.textContent='simple tracking mode: raise your hands (move them) · clap to stamp';
+    (function loop(){if(vid.readyState>=2)motionStep();requestAnimationFrame(loop)})();
+  }
+}
+
+// ---------- pointer fallback ----------
+let drag=null;
+function pos(e){const b=cv.getBoundingClientRect(),k=Math.min(b.width/W,b.height/H),ox=(b.width-W*k)/2,oy=(b.height-H*k)/2;return{x:(e.clientX-b.left-ox)/k,y:(e.clientY-b.top-oy)/k}}
+cv.addEventListener('pointerdown',e=>{if(tracking)return;drag=pos(e)});
+cv.addEventListener('pointermove',e=>{if(tracking||!drag)return;const p=pos(e);live={x:Math.min(drag.x,p.x),y:Math.min(drag.y,p.y),w:Math.abs(p.x-drag.x),h:Math.abs(p.y-drag.y)}});
+cv.addEventListener('pointerup',()=>{if(tracking||!drag)return;drag=null;if(live&&live.w>20&&live.h>20)stamp();live=null});
+
+// ---------- buttons ----------
+bStyle.onclick=()=>{si=(si+1)%STYLES.length;setStyleLabel()};
+bStamp.onclick=stamp;
+bClear.onclick=()=>{layers=[]};
+bTitle.onclick=()=>{try{const t=prompt('Title for the white card:',title);if(t)title=t.slice(0,16)}catch(e){}};
+addEventListener('keydown',e=>{if(e.key==='c')layers=[];if(e.key===' ')stamp();if(e.key==='s'){si=(si+1)%STYLES.length;setStyleLabel()}});
+
+requestAnimationFrame(frame);
+startTracking();
+</script>
+</body>
+</html>

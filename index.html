@@ -23,6 +23,7 @@ video{display:none}
 <div id="ui">
   <button id="bStyle">style: red</button>
   <button id="bStamp">stamp</button>
+  <button id="bCal">calibrate</button>
   <button id="bClear">clear</button>
   <button id="bTitle">title</button>
 </div>
@@ -115,52 +116,102 @@ function frame(){
     const now=performance.now();
     if(hands.some(isPinch)&&now-lastStamp>700){lastStamp=now;stamp()}
   }else if(live){paint(live,STYLES[si]);outline(live,'')}
+  drawCalib();
   requestAnimationFrame(frame);
 }
 
-// ---------- fallback tracker: skin colour + motion, no libraries ----------
-const MW=160,MH=90,mc=document.createElement('canvas');mc.width=MW;mc.height=MH;
+// ---------- built-in tracker: skin colour (YCbCr) + motion + blob tracking ----------
+const MW=192,MH=108,mc=document.createElement('canvas');mc.width=MW;mc.height=MH;
 const mx=mc.getContext('2d',{willReadFrequently:true});
-let prevG=null,energy=new Float32Array(MW*MH),gapWas=0,gapT=0;
+let prevG=null,miss=0,gapT=0,calibAt=0,calibNow=false,cal=null;
+const energy=new Float32Array(MW*MH),still=new Uint8Array(MW*MH),mask=new Uint8Array(MW*MH),dil=new Uint8Array(MW*MH),lab=new Int32Array(MW*MH);
+const CAL={x0:MW*.38|0,x1:MW*.62|0,y0:MH*.32|0,y1:MH*.68|0};
+
+function ycc(r,g,b){return[.299*r+.587*g+.114*b,128-.168736*r-.331264*g+.5*b,128+.5*r-.418688*g-.081312*b]}
+function isSkin(r,g,b){
+  const [y,cb,cr]=ycc(r,g,b);
+  if(cal)return y>35&&Math.abs(cb-cal.cb)<cal.tb&&Math.abs(cr-cal.cr)<cal.tr;
+  return y>45&&cb>77&&cb<127&&cr>133&&cr<173;
+}
+function sampleCal(d){
+  let n=0,sb=0,sr=0,sb2=0,sr2=0;
+  for(let y=CAL.y0;y<CAL.y1;y++)for(let x=CAL.x0;x<CAL.x1;x++){
+    const i=(y*MW+x)*4,[,cb,cr]=ycc(d[i],d[i+1],d[i+2]);
+    n++;sb+=cb;sr+=cr;sb2+=cb*cb;sr2+=cr*cr;
+  }
+  const mb=sb/n,mr=sr/n,vb=Math.sqrt(Math.max(0,sb2/n-mb*mb)),vr=Math.sqrt(Math.max(0,sr2/n-mr*mr));
+  cal={cb:mb,cr:mr,tb:Math.max(9,vb*2.8),tr:Math.max(9,vr*2.8)};
+  msg.textContent='skin colour calibrated ✓';
+}
 function boxToHand(x0,y0,x1,y1){
   const P=(x,y)=>({x,y,z:0}),h=[];
   for(let i=0;i<21;i++)h.push(P(x0,y0));
-  const cx=(x0+x1)/2,cy=(y0+y1)/2;
-  h[9]=P(cx,cy);h[8]=P(x1,y1);h[12]=P(x1,y0);h[16]=P(x0,y1);h[20]=P(x1,y1);
+  h[9]=P((x0+x1)/2,(y0+y1)/2);h[8]=P(x1,y1);h[12]=P(x1,y0);h[16]=P(x0,y1);h[20]=P(x1,y1);
   return h;
 }
 function motionStep(){
   mx.drawImage(vid,0,0,MW,MH);
-  const d=mx.getImageData(0,0,MW,MH).data,g=new Uint8Array(MW*MH);
-  const cols=[new Uint16Array(MW),new Uint16Array(MW)],rows=[new Uint16Array(MH),new Uint16Array(MH)],cnt=[0,0];
-  for(let i=0;i<MW*MH;i++){
+  const d=mx.getImageData(0,0,MW,MH).data,N=MW*MH,g=new Uint8Array(N);
+  if(calibNow){calibNow=false;sampleCal(d)}
+  for(let i=0;i<N;i++){
     const r=d[i*4],gg=d[i*4+1],b=d[i*4+2];
     g[i]=(r+gg+b)/3;
-    const moved=prevG&&Math.abs(g[i]-prevG[i])>14;
-    energy[i]=moved?1:energy[i]*.9;
-    const mn=Math.min(r,gg,b),skin=r>80&&r>gg&&r>b&&(r-mn)>14&&Math.abs(r-gg)>8&&r-b>18;
-    if(skin&&energy[i]>.35){
-      const x=i%MW,y=(i/MW)|0,k=x<MW/2?0:1;
-      cols[k][x]++;rows[k][y]++;cnt[k]++;
-    }
+    const moved=prevG&&Math.abs(g[i]-prevG[i])>12;
+    energy[i]=moved?1:energy[i]*.92;
+    const sk=isSkin(r,gg,b);
+    still[i]=(sk&&energy[i]<.15)?Math.min(255,still[i]+1):0;   // long-still skin = face/background
+    mask[i]=sk&&still[i]<120?1:0;
   }
   prevG=g;
-  const q=(arr,n,lo,hi)=>{let t=0,a=-1,b=-1;for(let i=0;i<arr.length;i++){t+=arr[i];if(a<0&&t>=n*lo)a=i;if(b<0&&t>=n*hi){b=i;break}}return [a,b<0?arr.length-1:b]};
-  const out=[];
-  for(let k=0;k<2;k++){
-    if(cnt[k]<45)continue;
-    const [x0,x1]=q(cols[k],cnt[k],.05,.95),[y0,y1]=q(rows[k],cnt[k],.05,.95);
-    if(x1-x0<4||y1-y0<4)continue;
-    out.push(boxToHand(1-(x1+1)/MW,y0/MH,1-x0/MW,(y1+1)/MH));
+  // clean up: 3x3 dilate so fingers join the palm
+  for(let y=1;y<MH-1;y++)for(let x=1;x<MW-1;x++){
+    const i=y*MW+x;
+    dil[i]=(mask[i]|mask[i-1]|mask[i+1]|mask[i-MW]|mask[i+MW]|mask[i-MW-1]|mask[i-MW+1]|mask[i+MW-1]|mask[i+MW+1]);
   }
-  hands=out;
-  // clap = hands come together after being apart -> stamp
-  if(out.length===2){
-    const gap=Math.abs(out[0][9].x-out[1][9].x),now=performance.now();
+  // connected components
+  lab.fill(0);let L=0;const comps=[],stack=[];
+  for(let s0=0;s0<N;s0++){
+    if(!dil[s0]||lab[s0])continue;
+    L++;let x0=MW,y0=MH,x1=0,y1=0,area=0,en=0;
+    stack.push(s0);lab[s0]=L;
+    while(stack.length){
+      const i=stack.pop(),x=i%MW,y=(i/MW)|0;
+      if(mask[i]){area++;en+=energy[i];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+        const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=MW||ny>=MH)continue;
+        const j=ny*MW+nx;if(dil[j]&&!lab[j]){lab[j]=L;stack.push(j)}
+      }
+    }
+    if(area>=70&&x1-x0>=6&&y1-y0>=6)comps.push({x0,y0,x1,y1,area,en:en/area});
+  }
+  comps.sort((a,b)=>b.area-a.area);
+  let c=comps.slice(0,3);
+  if(c.length===3){c.sort((a,b)=>a.en-b.en);c.shift()}          // drop the stillest = probably the face
+  c=c.slice(0,2).sort((a,b)=>(a.x0+a.x1)-(b.x0+b.x1));
+  if(c.length){
+    miss=0;
+    hands=c.map(k=>{
+      const px=2/MW,py=2/MH;
+      return boxToHand(Math.max(0,1-(k.x1+1)/MW-px),Math.max(0,k.y0/MH-py),Math.min(1,1-k.x0/MW+px),Math.min(1,(k.y1+1)/MH+py));
+    });
+  }else if(++miss>8)hands=[];
+  // clap: two hands far apart, then together -> stamp
+  if(hands.length===2){
+    const gap=Math.abs(hands[0][9].x-hands[1][9].x),now=performance.now();
     if(gap>.3)gapT=now;
-    if(gap<.14&&now-gapT<700&&now-lastStamp>900){lastStamp=now;stamp()}
+    if(gap<.16&&now-gapT<800&&now-lastStamp>900){lastStamp=now;stamp()}
   }
 }
+function drawCalib(){
+  if(!calibAt)return;
+  const left=calibAt-performance.now();
+  const sx=W/MW,sy=H/MH;
+  ctx.save();ctx.strokeStyle='#ffd400';ctx.lineWidth=3;ctx.setLineDash([8,6]);
+  ctx.strokeRect(CAL.x0*sx,CAL.y0*sy,(CAL.x1-CAL.x0)*sx,(CAL.y1-CAL.y0)*sy);ctx.restore();
+  if(left>0)msg.textContent='put your open hand inside the yellow box… '+Math.ceil(left/1000);
+  else{calibAt=0;calibNow=true}
+}
+function calibrate(){if(!tracking)return;hands=[];calibAt=performance.now()+3000}
 
 async function startTracking(){
   let stream;
@@ -176,8 +227,8 @@ async function startTracking(){
   try{
     if(typeof Hands==='undefined')throw 0;
     const hd=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
-    hd.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.5,minTrackingConfidence:.5});
-    hd.onResults(res=>{if(mode==='mp')hands=res.multiHandLandmarks||[]});
+    hd.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});
+    hd.onResults(res=>{if(mode!=='mp')return;const r=res.multiHandLandmarks||[];if(r.length){hands=r;miss=0}else if(++miss>6)hands=[]});
     await Promise.race([hd.initialize(),new Promise((_,j)=>setTimeout(j,10000))]);
     mode='mp';
     msg.textContent='two hands = frame corners · pinch to stamp';
@@ -186,7 +237,7 @@ async function startTracking(){
       requestAnimationFrame(loop);
     })();
   }catch(e){
-    msg.textContent='simple tracking mode: raise your hands (move them) · clap to stamp';
+    msg.textContent='built-in tracker: tap “calibrate” first for best results · keep hands moving · clap to stamp';
     (function loop(){if(vid.readyState>=2)motionStep();requestAnimationFrame(loop)})();
   }
 }
@@ -201,9 +252,10 @@ cv.addEventListener('pointerup',()=>{if(tracking||!drag)return;drag=null;if(live
 // ---------- buttons ----------
 bStyle.onclick=()=>{si=(si+1)%STYLES.length;setStyleLabel()};
 bStamp.onclick=stamp;
+bCal.onclick=calibrate;
 bClear.onclick=()=>{layers=[]};
 bTitle.onclick=()=>{try{const t=prompt('Title for the white card:',title);if(t)title=t.slice(0,16)}catch(e){}};
-addEventListener('keydown',e=>{if(e.key==='c')layers=[];if(e.key===' ')stamp();if(e.key==='s'){si=(si+1)%STYLES.length;setStyleLabel()}});
+addEventListener('keydown',e=>{if(e.key==='c')layers=[];if(e.key==='k')calibrate();if(e.key===' ')stamp();if(e.key==='s'){si=(si+1)%STYLES.length;setStyleLabel()}});
 
 requestAnimationFrame(frame);
 startTracking();
